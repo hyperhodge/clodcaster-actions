@@ -1,0 +1,12 @@
+# Your podcast script. Each line is SPEAKER: text.
+# A line with no SPEAKER: prefix continues the previous turn.
+# Optional voice overrides go at the top, before the first turn:
+#   voice.ALEX: emma
+#   voice.SAM: daniel
+# Voices: emma, alice, lily (British F) | george, daniel, lewis (British M)
+# Any Kokoro voice ID also works (e.g. af_heart, am_michael for US accents).
+
+ALEX: Welcome to the show. Today, something that sounds dry but really is not.
+SAM: How you govern artificial intelligence inside a bank.
+ALEX: Most people assume governance means slowing things down.
+SAM: The good frameworks do the opposite. It is a set of gates, not a wall.
