@@ -52,10 +52,11 @@ interview read-through, it does the job well.
   synthesises each turn, and stitches them into an mp3 with `ffmpeg`.
 - `.github/workflows/podcast.yml` wires it together and uploads the result.
 
-`core.py` is shared verbatim with the **Claude skill** version of this tool,
+`core.py` is shared verbatim with the
+[Claude skill](https://github.com/hyperhodge/clodcaster) version of this tool,
 which normalises *any* raw script format using Claude (no fixed format needed) and
-runs inside claude.ai. See the companion project for that. This Actions edition
-trades the free-form input for working anywhere with a GitHub account.
+runs inside claude.ai. This Actions edition trades the free-form input for working
+anywhere with a GitHub account.
 
 ## Cost
 
@@ -67,3 +68,9 @@ Private repos consume Actions minutes from your account's allowance.
 Voices: [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) via
 [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx). Kokoro is Apache-2.0
 licensed.
+
+## Licence
+
+Apache 2.0. See [LICENSE](./LICENSE) and [NOTICE](./NOTICE). Built on the
+Apache-2.0 licensed Kokoro model; voice weights are fetched at runtime, not
+redistributed here.
