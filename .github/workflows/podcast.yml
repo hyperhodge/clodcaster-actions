@@ -1,8 +1,8 @@
 name: Generate podcast
 
-# Renders the episode on 12 runners at once (each using all of its cores),
+# Renders the episode on 18 runners at once (each using all of its cores),
 # then joins the pieces into one mp3. A 45 minute episode is ~30 minutes of
-# single-core work; spread over 12 four-core runners it is a few minutes.
+# single-core work; spread over 18 runners it is a few minutes.
 
 on:
   push:
@@ -21,7 +21,7 @@ concurrency:
 
 env:
   SCRIPT: ${{ inputs.script || 'script.txt' }}
-  SHARDS: 12              # must match the length of the matrix list below
+  SHARDS: 18              # must match the length of the matrix list below
   PODCAST_CACHE: ${{ github.workspace }}/.weights
 
 jobs:
@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     steps:
       - uses: actions/checkout@v4
 
