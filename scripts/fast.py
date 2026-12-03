@@ -46,6 +46,7 @@ UNIT_CHARS = 400        # longest unit of text sent to the engine in one call
 SENTENCE_GAP = 0.25     # silence between units of the same turn
 SAMPLE_RATE = 24000     # Kokoro native, same as core.SAMPLE_RATE
 TURN_GAP = 0.4          # silence between turns, same as core.GAP_SECONDS
+MP3_KBPS = 64           # mono speech at 24 kHz: ~29 MB for 60 minutes
 
 _SENTENCE_END = re.compile(r"(?<=[.!?…])[\"')\]]*\s+")
 
@@ -194,7 +195,7 @@ def render(script_path, shard, shards, out_dir, workers=None, threads=1):
     mine = units[start:end]
     os.makedirs(out_dir, exist_ok=True)
     stats_path = os.path.join(out_dir, f"shard-{shard:03d}.json")
-    wav_path = os.path.join(out_dir, f"shard-{shard:03d}.wav")
+    mp3_path = os.path.join(out_dir, f"shard-{shard:03d}.mp3")
 
     if not mine:
         with open(stats_path, "w") as f:
@@ -224,7 +225,20 @@ def render(script_path, shard, shards, out_dir, workers=None, threads=1):
             clips.append(np.zeros(int(SAMPLE_RATE * u["gap_before"]), dtype=np.float32))
         clips.append(results[u["index"]].astype(np.float32))
     audio = np.concatenate(clips)
-    sf.write(wav_path, audio, SAMPLE_RATE, subtype="PCM_16")
+    # Each shard encodes its own mp3 (in parallel with the other shards), so
+    # the stitch step only joins bytes and needs no ffmpeg. lameenc writes bare
+    # constant-bitrate frames with no header, so the files join cleanly; any
+    # encoder padding lands inside the silence that starts every unit.
+    import lameenc
+    enc = lameenc.Encoder()
+    enc.set_bit_rate(MP3_KBPS)
+    enc.set_in_sample_rate(SAMPLE_RATE)
+    enc.set_channels(1)
+    enc.set_quality(5)
+    pcm = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+    with open(mp3_path, "wb") as f:
+        f.write(enc.encode(pcm))
+        f.write(enc.flush())
 
     audio_s = len(audio) / SAMPLE_RATE
     wall = time.time() - started
@@ -256,27 +270,19 @@ def _fmt(seconds):
 
 
 def stitch(shard_dir, out_path, run_started=None):
-    wavs = sorted(f for f in os.listdir(shard_dir) if f.startswith("shard-") and f.endswith(".wav"))
-    if not wavs:
+    parts = sorted(f for f in os.listdir(shard_dir) if f.startswith("shard-") and f.endswith(".mp3"))
+    if not parts:
         raise SystemExit(f"No shard audio found in {shard_dir}")
     stats = []
     for f in sorted(os.listdir(shard_dir)):
         if f.startswith("shard-") and f.endswith(".json"):
             with open(os.path.join(shard_dir, f)) as fh:
                 stats.append(json.load(fh))
-    list_path = os.path.join(shard_dir, "concat.txt")
-    with open(list_path, "w") as f:
-        for w in wavs:
-            f.write(f"file '{os.path.abspath(os.path.join(shard_dir, w))}'\n")
-    out_dir = os.path.dirname(os.path.abspath(out_path))
-    os.makedirs(out_dir, exist_ok=True)
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
-           "-f", "concat", "-safe", "0", "-i", list_path]
-    if out_path.lower().endswith(".mp3"):
-        cmd += ["-codec:a", "libmp3lame", "-qscale:a", "2"]
-    else:
-        cmd += ["-c", "copy"]
-    subprocess.run(cmd + [out_path], check=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as out:
+        for p in parts:  # shard order is episode order
+            with open(os.path.join(shard_dir, p), "rb") as f:
+                out.write(f.read())
 
     audio_s = sum(s.get("audio_seconds", 0) for s in stats)
     busy = [s for s in stats if s.get("units")]
