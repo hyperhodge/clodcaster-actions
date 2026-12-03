@@ -1,0 +1,83 @@
+name: Generate podcast
+
+# Renders the episode on 12 runners at once (each using all of its cores),
+# then joins the pieces into one mp3. A 45 minute episode is ~30 minutes of
+# single-core work; spread over 12 four-core runners it is a few minutes.
+
+on:
+  push:
+    paths:
+      - script.txt
+  workflow_dispatch:
+    inputs:
+      script:
+        description: Script file to read
+        default: script.txt
+        required: true
+
+concurrency:
+  group: podcast-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SCRIPT: ${{ inputs.script || 'script.txt' }}
+  SHARDS: 12              # must match the length of the matrix list below
+  PODCAST_CACHE: ${{ github.workspace }}/.weights
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Restore voice model
+        uses: actions/cache@v4
+        with:
+          path: .weights
+          key: kokoro-v1.0-fp16
+
+      - name: Install
+        run: pip install -q -r requirements.txt
+
+      - name: Render shard ${{ matrix.shard }}
+        run: python scripts/fast.py render "$SCRIPT" ${{ matrix.shard }} "$SHARDS" shards
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: shards/
+          retention-days: 1
+          compression-level: 0
+
+  stitch:
+    needs: render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: shards
+          merge-multiple: true
+
+      - name: Join and encode
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/fast.py stitch shards out/episode.mp3
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: episode
+          path: out/episode.mp3
+          compression-level: 0

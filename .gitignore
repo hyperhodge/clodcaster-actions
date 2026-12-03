@@ -1,0 +1,4 @@
+out/
+shards/
+.weights/
+__pycache__/
