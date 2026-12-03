@@ -1,12 +1,18 @@
-"""Tests for the parallel split (no audio, no model needed)."""
+"""Tests for the parallel split, the shared queue and the stitch (no audio, no model needed)."""
 
+import json
 import os
+import queue
 import sys
+import tempfile
+import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
-from fast import TURN_GAP, SENTENCE_GAP, make_units, shard_ranges, split_text  # noqa: E402
+from fast import (TURN_GAP, SENTENCE_GAP, LocalClaims, chunk_plan, make_units,  # noqa: E402
+                  missing_chunks, next_chunk, split_text, stitch, work_loop)
 
 
 def words(s):
@@ -45,24 +51,120 @@ class Units(unittest.TestCase):
             expected = TURN_GAP if u["turn"] != prev["turn"] else SENTENCE_GAP
             self.assertEqual(u["gap_before"], expected)
 
-    def test_shards_cover_everything_in_order(self):
+    def test_chunks_cover_everything_in_order(self):
         units = make_units(self.turns(40))
-        for shards in (1, 3, 12, 50):
-            ranges = shard_ranges(units, shards)
-            self.assertEqual(len(ranges), shards)
-            covered = [i for a, b in ranges for i in range(a, b)]
+        for workers in (1, 3, 12, 18, 50):
+            chunks = chunk_plan(units, workers)
+            covered = [i for a, b in chunks for i in range(a, b)]
             self.assertEqual(covered, list(range(len(units))))
+            self.assertTrue(all(b > a for a, b in chunks))
 
-    def test_shards_are_balanced(self):
-        units = make_units(self.turns(40))
-        ranges = shard_ranges(units, 12)
-        sizes = [sum(len(u["text"]) for u in units[a:b]) for a, b in ranges]
-        self.assertLess(max(sizes), 1.5 * (sum(sizes) / 12))
+    def test_big_chunks_first_single_units_last(self):
+        units = make_units(self.turns(60))
+        chunks = chunk_plan(units, 6)
+        sizes = [sum(len(u["text"]) for u in units[a:b]) for a, b in chunks]
+        total = sum(sizes)
+        first, second = sizes[:6], sizes[6:12]
+        self.assertGreater(min(first), max(second))
+        self.assertLess(max(first), 1.3 * total / 12)
+        self.assertTrue(all(b - a == 1 for a, b in chunks[12:]))
+        self.assertGreater(len(chunks), 12)
 
-    def test_short_script_leaves_shards_empty(self):
+    def test_short_script_still_covered(self):
         units = make_units(self.turns(1, length=100))
-        ranges = shard_ranges(units, 12)
-        self.assertEqual(sum(b - a for a, b in ranges), len(units))
+        chunks = chunk_plan(units, 18)
+        self.assertLessEqual(len(chunks), len(units))
+        self.assertEqual(sum(b - a for a, b in chunks), len(units))
+
+    def test_no_units_no_chunks(self):
+        self.assertEqual(chunk_plan([], 18), [])
+
+
+class SharedQueue(unittest.TestCase):
+    """Several workers sharing one claim folder: every chunk once, fast ones doing more."""
+
+    def test_claims_are_exclusive(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = LocalClaims(d), LocalClaims(d)
+            self.assertTrue(a.claim(3))
+            self.assertFalse(b.claim(3))
+            self.assertEqual(b.claimed(), {3})
+
+    def test_next_chunk_prefers_own_then_lowest_free(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = LocalClaims(d)
+            self.assertEqual(next_chunk(c, 5, first=2), 2)
+            self.assertEqual(next_chunk(c, 5, first=2), 0)
+            self.assertEqual(next_chunk(c, 5), 1)
+            self.assertEqual(next_chunk(c, 5, first=9), 3)
+            self.assertEqual(next_chunk(c, 5), 4)
+            self.assertIsNone(next_chunk(c, 5))
+
+    def run_workers(self, delays, n_units=60):
+        """Threads standing in for runners; each unit takes `delay` seconds."""
+        chunks = [(0, 4), (4, 8), (8, 10), (10, 12)] + [(j, j + 1) for j in range(12, n_units)]
+        done, lock = {}, threading.Lock()
+        with tempfile.TemporaryDirectory() as d:
+            def runner(w, delay):
+                q = queue.Queue()
+
+                def submit(i):
+                    time.sleep(delay)
+                    q.put((i, f"audio{i}", delay))
+
+                def on_chunk(k, samples, secs):
+                    a, b = chunks[k]
+                    self.assertEqual(sorted(samples), list(range(a, b)))
+                    with lock:
+                        done.setdefault(k, []).append(w)
+
+                work_loop(chunks, LocalClaims(d), submit, q, slots=2, first=w, on_chunk=on_chunk)
+
+            threads = [threading.Thread(target=runner, args=(w, s)) for w, s in enumerate(delays)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        return chunks, done
+
+    def test_every_chunk_rendered_exactly_once(self):
+        chunks, done = self.run_workers([0.001, 0.003, 0.0005, 0.002])
+        self.assertEqual(sorted(done), list(range(len(chunks))))
+        self.assertTrue(all(len(w) == 1 for w in done.values()))
+
+    def test_fast_workers_take_more(self):
+        chunks, done = self.run_workers([0.0005, 0.02])
+        per = {0: 0, 1: 0}
+        for (w,) in done.values():
+            per[w] += 1
+        self.assertGreater(per[0], 3 * per[1])
+
+
+class Stitch(unittest.TestCase):
+    def write_chunk(self, d, k, of, data):
+        with open(os.path.join(d, f"chunk-{k:03d}.mp3"), "wb") as f:
+            f.write(data)
+        with open(os.path.join(d, f"chunk-{k:03d}.json"), "w") as f:
+            json.dump({"chunk": k, "of": of, "worker": k % 2, "audio_seconds": 1.0,
+                       "compute_seconds": 0.5, "voice_mapping": {"A": "x"}}, f)
+
+    def test_waits_for_every_chunk_then_joins_in_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(missing_chunks(d))
+            for k in (2, 0, 11, 1):
+                self.write_chunk(d, k, 12, bytes([k]) * 3)
+            self.assertEqual(missing_chunks(d), list(range(3, 11)))
+            with self.assertRaises(SystemExit):
+                stitch(d, os.path.join(d, "out.mp3"))
+            for k in range(3, 11):
+                self.write_chunk(d, k, 12, bytes([k]) * 3)
+            self.assertEqual(missing_chunks(d), [])
+            out = os.path.join(d, "out", "episode.mp3")
+            summary = stitch(d, out)
+            with open(out, "rb") as f:
+                self.assertEqual(f.read(), b"".join(bytes([k]) * 3 for k in range(12)))
+            self.assertEqual(summary["chunks"], 12)
+            self.assertEqual(summary["machines_used"], 2)
 
 
 if __name__ == "__main__":

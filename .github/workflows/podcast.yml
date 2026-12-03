@@ -2,7 +2,12 @@ name: Generate podcast
 
 # Renders the episode on 18 runners at once (each using all of its cores),
 # then joins the pieces into one mp3. A 45 minute episode is ~30 minutes of
-# single-core work; spread over 18 runners it is a few minutes.
+# single-core work; spread over 18 runners it takes a couple of minutes.
+#
+# The runners share one queue of pieces (see scripts/fast.py): a fast runner
+# does more, a slow or late one does less, so no single machine holds up the
+# episode. The stitch job starts with the runners and joins the pieces as soon
+# as the last one lands.
 
 on:
   push:
@@ -19,9 +24,13 @@ concurrency:
   group: podcast-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write   # the queue's claim markers (refs/clodcaster/<run>/...)
+  actions: read     # the stitch job reads the pieces while the run is going
+
 env:
   SCRIPT: ${{ inputs.script || 'script.txt' }}
-  SHARDS: 18              # must match the length of the matrix list below
+  WORKERS: 18             # must match the length of the matrix list below
   PODCAST_CACHE: ${{ github.workspace }}/.weights
 
 jobs:
@@ -30,7 +39,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+        worker: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
     steps:
       - uses: actions/checkout@v4
 
@@ -49,35 +58,52 @@ jobs:
       - name: Install
         run: pip install -q -r requirements.txt
 
-      - name: Render shard ${{ matrix.shard }}
-        run: python scripts/fast.py render "$SCRIPT" ${{ matrix.shard }} "$SHARDS" shards
+      - name: Render from the shared queue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python scripts/fast.py work "$SCRIPT" ${{ matrix.worker }} "$WORKERS" parts
 
       - uses: actions/upload-artifact@v4
         with:
-          name: shard-${{ matrix.shard }}
-          path: shards/
+          name: part-${{ matrix.worker }}
+          path: parts/chunk-*
+          if-no-files-found: ignore
           retention-days: 1
           compression-level: 0
 
   stitch:
-    needs: render
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
         with:
-          pattern: shard-*
-          path: shards
-          merge-multiple: true
+          sparse-checkout: scripts
 
-      - name: Join and encode
+      - name: Collect the pieces as they finish
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 scripts/fast.py stitch shards out/episode.mp3
+        run: python3 scripts/fast.py collect parts
+
+      - name: Join
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/fast.py stitch parts out/episode.mp3
 
       - uses: actions/upload-artifact@v4
         with:
           name: episode
           path: out/episode.mp3
           compression-level: 0
+
+  tidy:
+    needs: [render, stitch]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete the queue's claim markers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          for ref in $(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/clodcaster/$KEY/" --jq '.[].ref'); do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/${ref}" --silent || true
+          done
