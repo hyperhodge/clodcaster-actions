@@ -20,6 +20,13 @@ on:
         description: Script file to read
         default: script.txt
         required: true
+      script_gz:
+        description: >-
+          A private script, gzipped then base64-encoded, used instead of the file
+          above so it never enters the repository. Delete the run afterwards to
+          remove it from GitHub.
+        default: ""
+        required: false
 
 concurrency:
   group: podcast-${{ github.ref }}
@@ -44,6 +51,15 @@ jobs:
         worker: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - uses: actions/checkout@v4
+
+      - name: Unpack a private script
+        if: inputs.script_gz != ''
+        env:
+          SCRIPT_GZ: ${{ inputs.script_gz }}
+        run: |
+          mkdir -p private
+          printf '%s' "$SCRIPT_GZ" | base64 -d | gunzip > private/script.txt
+          echo "SCRIPT=private/script.txt" >> "$GITHUB_ENV"
 
       - uses: actions/setup-python@v5
         with:

@@ -2,3 +2,4 @@ out/
 shards/
 .weights/
 __pycache__/
+private/
