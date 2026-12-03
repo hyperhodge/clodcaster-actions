@@ -11,7 +11,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 
-from fast import (TURN_GAP, SENTENCE_GAP, LocalClaims, chunk_plan, make_units,  # noqa: E402
+from fast import (TURN_GAP, SENTENCE_GAP, LocalClaims, chunk_plan, claim_order, make_units,  # noqa: E402
                   missing_chunks, next_chunk, split_text, stitch, work_loop)
 
 
@@ -99,6 +99,33 @@ class SharedQueue(unittest.TestCase):
             self.assertEqual(next_chunk(c, 5, first=9), 3)
             self.assertEqual(next_chunk(c, 5), 4)
             self.assertIsNone(next_chunk(c, 5))
+
+    def test_next_chunk_follows_the_order_given(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = LocalClaims(d)
+            got = [next_chunk(c, [4, 1, 3, 0, 2]) for _ in range(6)]
+            self.assertEqual(got, [4, 1, 3, 0, 2, None])
+
+    def test_spread_still_claims_everything_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            c = LocalClaims(d)
+            got = [next_chunk(c, 20, spread=3) for _ in range(21)]
+            self.assertIsNone(got[-1])
+            self.assertEqual(sorted(got[:-1]), list(range(20)))
+
+    def test_stale_list_of_claims_cannot_loop_forever(self):
+        class Stale:
+            def claimed(self):
+                return set()          # a list that never shows anything taken
+
+            def claim(self, k):
+                return False          # but every chunk is taken
+        self.assertIsNone(next_chunk(Stale(), 10))
+
+    def test_claim_order_is_longest_first(self):
+        units = [{"text": "x" * n} for n in (50, 400, 10, 300, 200)]
+        chunks = [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]
+        self.assertEqual(claim_order(chunks, units), [1, 3, 4, 0, 2])
 
     def run_workers(self, delays, n_units=60):
         """Threads standing in for runners; each unit takes `delay` seconds."""

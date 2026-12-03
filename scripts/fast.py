@@ -38,12 +38,13 @@ How the split works
 
 core.py is deliberately left untouched (it is shared verbatim with the Claude
 skill); this file only imports from it. collect and stitch need nothing but
-the standard library, so the stitch job installs no packages.
+the standard library.
 """
 
 import json
 import os
 import queue
+import random
 import re
 import sys
 import time
@@ -194,6 +195,7 @@ class GitHubClaims:
 
     def __init__(self, repo, token, key, sha, api="https://api.github.com"):
         self.repo, self.token, self.key, self.sha, self.api = repo, token, key, sha, api
+        self.calls = 0
 
     def _call(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
@@ -202,6 +204,7 @@ class GitHubClaims:
         req.add_header("Accept", "application/vnd.github+json")
         if data is not None:
             req.add_header("Content-Type", "application/json")
+        self.calls += 1
         with urllib.request.urlopen(req, timeout=15) as r:
             return r.status, json.load(r)
 
@@ -216,18 +219,26 @@ class GitHubClaims:
         return set()
 
     def claim(self, k):
+        """True if this runner won chunk k, False if another runner holds it.
+
+        Only a 422 saying the ref exists means another runner has it. GitHub
+        also answers 422 when two refs are written at the same moment (the
+        first private run lost minutes to treating that as "taken"), so any
+        other refusal is retried after a short random wait.
+        """
         ref = f"refs/clodcaster/{self.key}/c{k:03d}"
-        for attempt in range(3):
+        for attempt in range(6):
             try:
                 self._call("POST", "git/refs", {"ref": ref, "sha": self.sha})
                 return True
             except urllib.error.HTTPError as e:
-                if e.code == 422:      # already exists: another runner has it
+                body = e.read().decode(errors="replace")
+                if e.code == 422 and "already exists" in body:
                     return False
-                print(f"  (claim {k} failed with HTTP {e.code}, retrying)", flush=True)
+                print(f"  (claim {k}: HTTP {e.code} {body[:120]}, retrying)", flush=True)
             except Exception as e:
                 print(f"  (claim {k} failed: {e}, retrying)", flush=True)
-            time.sleep(1 + attempt)
+            time.sleep(random.uniform(0.2, 0.6) * (attempt + 1))
         return True
 
 
@@ -240,25 +251,45 @@ def claims_from_env(out_dir):
     return LocalClaims(os.path.join(out_dir, ".claims"))
 
 
-def next_chunk(claims, n_chunks, first=None):
-    """Claim a chunk: `first` if it is free, else the lowest unclaimed one.
+def claim_order(chunks, units):
+    """The order chunks are handed out: longest text first.
 
-    Returns its number, or None when every chunk is taken.
+    The big chunks go first anyway; among the single units at the end, the
+    long ones go before the short ones, so the last unit any runner starts is
+    a short one and nobody finishes far behind the rest.
     """
-    if first is not None and first < n_chunks and claims.claim(first):
+    size = [sum(len(u["text"]) for u in units[a:b]) for a, b in chunks]
+    return sorted(range(len(chunks)), key=lambda k: -size[k])
+
+
+def next_chunk(claims, order, first=None, spread=1):
+    """Claim a chunk: `first` if it is free, else the next unclaimed one in `order`.
+
+    `order` is a list of chunk numbers, or a count meaning 0, 1, 2... With
+    spread > 1 the runner tries a random one of the next `spread` free chunks
+    first, so runners asking at the same moment rarely ask for the same chunk.
+    Returns the chunk number, or None when every chunk is taken.
+    """
+    order = list(range(order)) if isinstance(order, int) else list(order)
+    if first is not None and first in order and claims.claim(first):
         return first
+    lost = set()
     while True:
-        taken = claims.claimed()
-        free = [k for k in range(n_chunks) if k not in taken]
+        taken = claims.claimed() | lost
+        free = [k for k in order if k not in taken]
         if not free:
             return None
+        if spread > 1:
+            pick = random.randrange(min(spread, len(free)))
+            free.insert(0, free.pop(pick))
         for k in free:
             if claims.claim(k):
                 return k
-        # Lost every race on that list: look again.
+            lost.add(k)
 
 
-def work_loop(chunks, claims, submit, results, slots, first=None, on_chunk=None):
+def work_loop(chunks, claims, submit, results, slots, first=None, on_chunk=None,
+              order=None, spread=1):
     """Keep `slots` units in flight, claiming chunks as capacity frees up.
 
     submit(unit_index) starts a unit; results.get() returns
@@ -270,7 +301,8 @@ def work_loop(chunks, claims, submit, results, slots, first=None, on_chunk=None)
     mine, in_flight, exhausted = [], 0, False
     while True:
         while not exhausted and in_flight < slots:
-            k = next_chunk(claims, len(chunks), first if not mine else None)
+            k = next_chunk(claims, len(chunks) if order is None else order,
+                           first if not mine else None, spread)
             if k is None:
                 exhausted = True
                 break
@@ -394,10 +426,12 @@ def work(script_path, worker, workers, out_dir, cores=None, threads=1, claims=No
 
     try:
         mine = work_loop(chunks, claims, submit, Results(), slots=cores,
-                         first=worker, on_chunk=on_chunk)
+                         first=worker, on_chunk=on_chunk,
+                         order=claim_order(chunks, units), spread=3)
     finally:
         pool.terminate()
-    print(f"Worker {worker}: rendered chunks {mine} in {time.time() - started:.0f}s", flush=True)
+    calls = f", {claims.calls} API calls" if hasattr(claims, "calls") else ""
+    print(f"Worker {worker}: rendered chunks {mine} in {time.time() - started:.0f}s{calls}", flush=True)
 
 
 # --------------------------------------------------------------------------
@@ -431,8 +465,9 @@ def _gh(path, token, raw=False):
 def collect(folder, poll=2.0, deadline=1200):
     """Download this run's part-* artifacts as they appear, until no chunk is missing.
 
-    Runs beside the render jobs, so the episode is joined as soon as its last
-    chunk lands, without waiting for a slow or late runner to shut down.
+    Runs on runner 0 once the queue is empty, so the episode is joined as
+    soon as its last chunk lands, without waiting for the other runners to
+    shut down.
     Fails, naming the missing chunks, if every render job has ended without them.
     """
     import io
@@ -463,7 +498,8 @@ def collect(folder, poll=2.0, deadline=1200):
         if checks % 5 == 0:
             try:
                 jobs = _gh(f"repos/{repo}/actions/runs/{run}/jobs?per_page=100", token)["jobs"]
-                render = [j for j in jobs if j["name"].startswith("render")]
+                me = os.environ.get("RUNNER_NAME")
+                render = [j for j in jobs if j["name"].startswith("render") and j.get("runner_name") != me]
                 ended = render and all(j["status"] == "completed" for j in render)
                 if ended:
                     # One last look, in case the final upload landed after the list above.
