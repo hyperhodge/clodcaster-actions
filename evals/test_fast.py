@@ -159,6 +159,27 @@ class SharedQueue(unittest.TestCase):
         self.assertEqual(sorted(done), list(range(len(chunks))))
         self.assertTrue(all(len(w) == 1 for w in done.values()))
 
+    def test_slow_claims_do_not_leave_cores_idle(self):
+        """Claims run ahead on a thread: 20 one-unit chunks, each claim as slow as a unit."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        class SlowClaims(LocalClaims):
+            def claim(self, k):
+                time.sleep(0.03)
+                return super().claim(k)
+
+        chunks = [(i, i + 1) for i in range(20)]
+        q = queue.Queue()
+        with tempfile.TemporaryDirectory() as d, ThreadPoolExecutor(1) as core:
+            def submit(i):
+                core.submit(lambda: (time.sleep(0.03), q.put((i, None, 0.03))))
+            t0 = time.time()
+            mine = work_loop(chunks, SlowClaims(d), submit, q, slots=1)
+            wall = time.time() - t0
+        self.assertEqual(sorted(mine), list(range(20)))
+        # Claim then render, one after the other, would take 20 x 0.06 = 1.2s.
+        self.assertLess(wall, 0.95)
+
     def test_fast_workers_take_more(self):
         chunks, done = self.run_workers([0.0005, 0.02])
         per = {0: 0, 1: 0}

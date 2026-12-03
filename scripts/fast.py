@@ -28,10 +28,11 @@ How the split works
    leaves the whole episode waiting for the slowest machine; a queue lets fast
    machines do more and late ones pick up what is left. The small chunks at
    the end keep the last runner to finish from being far behind the others.
-6. A claim is a git ref, refs/clodcaster/<run>/c<NNN>, created through the
-   GitHub API. Creating a ref that exists fails, so exactly one runner wins
-   each chunk. The refs point at the commit being built and hold no content;
-   the workflow's tidy job deletes them afterwards.
+6. A claim is an issue label, cc-<run>-<NNN>, created through the GitHub API.
+   Creating a label that exists fails, so exactly one runner wins each chunk.
+   Claims are made on a background thread before a core runs dry, so no core
+   waits on GitHub. The labels hold no content; the workflow's tidy job
+   deletes them afterwards.
 7. Each chunk is encoded to its own mp3. Because every unit brings its own
    leading silence, the episode is the chunk files joined byte for byte in
    chunk order.
@@ -186,15 +187,21 @@ class LocalClaims:
 
 
 class GitHubClaims:
-    """Claims as git refs created through the GitHub API, shared by every runner.
+    """Claims as issue labels created through the GitHub API, shared by every runner.
+
+    A label name is unique in a repository, so creating cc-<run>-<NNN> succeeds
+    for exactly one runner. Labels were chosen over git refs after timing
+    both: a ref takes over a second to create and GitHub writes them one at a
+    time per repository, so fifteen runners queued behind each other; a label
+    takes a fraction of that. The tidy job deletes them after the run.
 
     If the API keeps failing, a claim is taken as won: the chunk may then be
     rendered twice, which costs time but never breaks the episode, because
     the stitch keeps one copy of each chunk.
     """
 
-    def __init__(self, repo, token, key, sha, api="https://api.github.com"):
-        self.repo, self.token, self.key, self.sha, self.api = repo, token, key, sha, api
+    def __init__(self, repo, token, key, api="https://api.github.com"):
+        self.repo, self.token, self.prefix, self.api = repo, token, f"cc-{key}-", api
         self.calls = 0
 
     def _call(self, method, path, body=None):
@@ -211,8 +218,14 @@ class GitHubClaims:
     def claimed(self):
         for attempt in range(3):
             try:
-                _, refs = self._call("GET", f"git/matching-refs/clodcaster/{self.key}/")
-                return {int(r["ref"].rsplit("/c", 1)[1]) for r in refs}
+                found, page = set(), 1
+                while True:
+                    _, labels = self._call("GET", f"labels?per_page=100&page={page}")
+                    found |= {int(l["name"][len(self.prefix):]) for l in labels
+                              if l["name"].startswith(self.prefix)}
+                    if len(labels) < 100:
+                        return found
+                    page += 1
             except Exception as e:
                 print(f"  (could not list claims: {e})", flush=True)
                 time.sleep(1 + attempt)
@@ -221,19 +234,16 @@ class GitHubClaims:
     def claim(self, k):
         """True if this runner won chunk k, False if another runner holds it.
 
-        Only a 422 saying the ref exists means another runner has it. GitHub
-        also answers 422 when two refs are written at the same moment (the
-        first private run lost minutes to treating that as "taken"), so any
+        Only a 422 saying the name exists means another runner has it; any
         other refusal is retried after a short random wait.
         """
-        ref = f"refs/clodcaster/{self.key}/c{k:03d}"
         for attempt in range(6):
             try:
-                self._call("POST", "git/refs", {"ref": ref, "sha": self.sha})
+                self._call("POST", "labels", {"name": f"{self.prefix}{k:03d}", "color": "ededed"})
                 return True
             except urllib.error.HTTPError as e:
                 body = e.read().decode(errors="replace")
-                if e.code == 422 and "already exists" in body:
+                if e.code == 422 and ("already_exists" in body or "already exists" in body):
                     return False
                 print(f"  (claim {k}: HTTP {e.code} {body[:120]}, retrying)", flush=True)
             except Exception as e:
@@ -244,10 +254,10 @@ class GitHubClaims:
 
 def claims_from_env(out_dir):
     repo, run = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_RUN_ID")
-    token, sha = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_SHA")
-    if repo and run and token and sha:
+    token = os.environ.get("GITHUB_TOKEN")
+    if repo and run and token:
         key = f"{run}-{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}"
-        return GitHubClaims(repo, token, key, sha)
+        return GitHubClaims(repo, token, key)
     return LocalClaims(os.path.join(out_dir, ".claims"))
 
 
@@ -288,24 +298,44 @@ def next_chunk(claims, order, first=None, spread=1):
             lost.add(k)
 
 
-def work_loop(chunks, claims, submit, results, slots, first=None, on_chunk=None,
+def work_loop(chunks, claims, submit, events, slots, first=None, on_chunk=None,
               order=None, spread=1):
-    """Keep `slots` units in flight, claiming chunks as capacity frees up.
+    """Keep every core busy, claiming the next chunk before a core runs dry.
 
-    submit(unit_index) starts a unit; results.get() returns
-    (unit_index, samples, seconds) for a finished one. When every unit of a
-    chunk is back, on_chunk(k, {unit_index: samples}, seconds) is called.
+    submit(unit_index) starts a unit; each finished unit puts
+    (unit_index, samples, seconds) on `events` (an exception instead, if it
+    failed). Claims run on a background thread and put ("claim", k) on the
+    same queue, so no core waits on GitHub: a new claim starts as soon as no
+    unit is queued beyond the ones running. When every unit of a chunk is
+    back, on_chunk(k, {unit_index: samples}, seconds) is called.
     Returns the chunk numbers this worker rendered, in claim order.
     """
+    import threading
     owner, waiting, got, spent = {}, {}, {}, {}
-    mine, in_flight, exhausted = [], 0, False
+    mine, in_flight, exhausted, claiming = [], 0, False, False
+    pick_from = len(chunks) if order is None else order
+
+    def claim_in_background(first_choice):
+        try:
+            events.put(("claim", next_chunk(claims, pick_from, first_choice, spread)))
+        except BaseException as e:  # surface it in the main loop
+            events.put(e)
+
     while True:
-        while not exhausted and in_flight < slots:
-            k = next_chunk(claims, len(chunks) if order is None else order,
-                           first if not mine else None, spread)
+        if not exhausted and not claiming and in_flight <= slots:
+            claiming = True
+            threading.Thread(target=claim_in_background, daemon=True,
+                             args=(first if not mine else None,)).start()
+        if in_flight == 0 and not claiming:
+            return mine
+        item = events.get()
+        if isinstance(item, BaseException):
+            raise item
+        if item[0] == "claim":
+            claiming, k = False, item[1]
             if k is None:
                 exhausted = True
-                break
+                continue
             mine.append(k)
             a, b = chunks[k]
             waiting[k], got[k], spent[k] = b - a, {}, 0.0
@@ -313,9 +343,8 @@ def work_loop(chunks, claims, submit, results, slots, first=None, on_chunk=None,
                 owner[i] = k
                 submit(i)
             in_flight += b - a
-        if in_flight == 0:
-            return mine
-        i, samples, secs = results.get()
+            continue
+        i, samples, secs = item
         in_flight -= 1
         k = owner[i]
         got[k][i] = samples
@@ -400,13 +429,6 @@ def work(script_path, worker, workers, out_dir, cores=None, threads=1, claims=No
         pool.apply_async(_render_unit, (units[i],), callback=done.put,
                          error_callback=lambda e: done.put(e))
 
-    class Results:
-        def get(self):
-            item = done.get()
-            if isinstance(item, BaseException):
-                raise item
-            return item
-
     def on_chunk(k, samples, secs):
         a, b = chunks[k]
         clips = []
@@ -425,7 +447,7 @@ def work(script_path, worker, workers, out_dir, cores=None, threads=1, claims=No
               f"{time.time() - started:.0f}s in", flush=True)
 
     try:
-        mine = work_loop(chunks, claims, submit, Results(), slots=cores,
+        mine = work_loop(chunks, claims, submit, done, slots=cores,
                          first=worker, on_chunk=on_chunk,
                          order=claim_order(chunks, units), spread=3)
     finally:
@@ -462,7 +484,7 @@ def _gh(path, token, raw=False):
         return r.read() if raw else json.load(r)
 
 
-def collect(folder, poll=2.0, deadline=1200):
+def collect(folder, poll=1.0, deadline=1200):
     """Download this run's part-* artifacts as they appear, until no chunk is missing.
 
     Runs on runner 0 once the queue is empty, so the episode is joined as
@@ -472,6 +494,7 @@ def collect(folder, poll=2.0, deadline=1200):
     """
     import io
     import zipfile
+    from concurrent.futures import ThreadPoolExecutor
     repo, run, token = os.environ["GITHUB_REPOSITORY"], os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_TOKEN"]
     os.makedirs(folder, exist_ok=True)
     seen, t0, checks = set(), time.time(), 0
@@ -481,12 +504,19 @@ def collect(folder, poll=2.0, deadline=1200):
         except Exception as e:
             print(f"  (could not list artifacts: {e})", flush=True)
             arts = []
-        for a in arts:
-            if a["name"].startswith("part-") and a["id"] not in seen and not a.get("expired"):
-                try:
-                    data = _gh(a["archive_download_url"], token, raw=True)
-                except Exception as e:
-                    print(f"  (could not fetch {a['name']}: {e})", flush=True)
+        new = [a for a in arts
+               if a["name"].startswith("part-") and a["id"] not in seen and not a.get("expired")]
+
+        def fetch(a):
+            try:
+                return a, _gh(a["archive_download_url"], token, raw=True)
+            except Exception as e:
+                print(f"  (could not fetch {a['name']}: {e})", flush=True)
+                return a, None
+
+        with ThreadPoolExecutor(8) as pool:  # downloads in parallel
+            for a, data in pool.map(fetch, new):
+                if data is None:
                     continue
                 zipfile.ZipFile(io.BytesIO(data)).extractall(folder)
                 seen.add(a["id"])

@@ -26,7 +26,8 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write   # the queue's claim markers (refs/clodcaster/<run>/...)
+  contents: read
+  issues: write     # the queue's claim markers are labels (cc-<run>-<NNN>)
   actions: read     # runner 0 reads the other runners' pieces while the run is going
 
 env:
@@ -99,13 +100,11 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: scripts
-
-      - name: Delete the queue's claim markers
+      - name: Delete the queue's claim labels
         env:
-          KEY: ${{ github.run_id }}-${{ github.run_attempt }}
+          GH_TOKEN: ${{ github.token }}
+          PREFIX: cc-${{ github.run_id }}-${{ github.run_attempt }}-
         run: |
-          refs=$(git ls-remote origin "refs/clodcaster/$KEY/*" | cut -f2)
-          if [ -n "$refs" ]; then git push origin $(printf ' :%s' $refs); fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/labels?per_page=100" --jq '.[].name' \
+            | grep "^$PREFIX" \
+            | xargs -r -P 8 -I{} gh api -X DELETE "repos/$GITHUB_REPOSITORY/labels/{}" --silent || true
